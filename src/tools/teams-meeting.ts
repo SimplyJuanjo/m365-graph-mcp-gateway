@@ -1,22 +1,57 @@
 import { z } from 'zod';
-import { isLoggedIn } from '../auth/index.js';
-import { ok, fail } from '../utils/helpers.js';
-import { graphCache } from '../utils/cache.js';
-import { resolveMeeting, listMeetingTranscripts, getMeetingTranscript, getTranscriptContent, pickTranscript, listChats, pickChat } from '../graph/teams.js';
-import type { ToolSpec } from '../utils/types.js';
+import {
+  resolveMeeting,
+  listMeetingTranscripts,
+  getMeetingTranscript,
+  getTranscriptContent,
+  pickTranscript,
+  listChats,
+  pickChat,
+} from '../graph/teams.js';
+import { ok, fail } from './results.js';
+import { requireLoggedIn, readThroughGraphCache, GRAPH_CACHE_TTL_MS } from './shared.js';
+import { defineTool } from './types.js';
+import type { ToolSpec, ToolSuccess } from './types.js';
 
-const CACHE_TTL_MS = 30_000;
+type GraphHttpErrorLike = {
+  statusCode?: unknown;
+  status?: unknown;
+  code?: unknown;
+};
 
-/** Map Graph error status codes / messages to structured unavailability reasons. */
+type GraphMeeting = NonNullable<Awaited<ReturnType<typeof resolveMeeting>>>;
+type GraphTranscript = Awaited<ReturnType<typeof listMeetingTranscripts>>['transcripts'][number];
+type GraphChat = Awaited<ReturnType<typeof listChats>>['chats'][number];
+
 function transcriptUnavailableReason(err: unknown): string | null {
+  const details = err as GraphHttpErrorLike | undefined;
+  const status = typeof details?.statusCode === 'number' ? details.statusCode : typeof details?.status === 'number' ? details.status : undefined;
+  const code = typeof details?.code === 'string' ? details.code : undefined;
   const message = err instanceof Error ? err.message : String(err);
-  if (message.includes('404') || message.includes('not found')) return 'transcription_not_enabled';
-  if (message.includes('403') || message.includes('Forbidden')) return 'no_permission';
-  if (message.includes('410') || message.includes('Gone')) return 'meeting_expired';
+
+  if (status === 404 || code === 'NotFound' || /\b404\b|not found/i.test(message)) return 'transcription_not_enabled';
+  if (status === 403 || code === 'Forbidden' || /\b403\b|forbidden/i.test(message)) return 'no_permission';
+  if (status === 410 || code === 'Gone' || /\b410\b|gone/i.test(message)) return 'meeting_expired';
   return null;
 }
 
-function newestTranscript(transcripts: Record<string, unknown>[]): Record<string, unknown> | null {
+async function withTranscriptAvailability<T>(message: string, details: Record<string, unknown>, loader: () => Promise<T>) {
+  try {
+    return await loader();
+  } catch (err) {
+    const reason = transcriptUnavailableReason(err);
+    if (reason) {
+      return ok(message, { available: false, reason, ...details });
+    }
+    throw err;
+  }
+}
+
+function isToolSuccess(value: unknown): value is ToolSuccess {
+  return typeof value === 'object' && value !== null && 'structuredContent' in value && 'content' in value;
+}
+
+function newestTranscript(transcripts: GraphTranscript[]): GraphTranscript | null {
   return [...transcripts].sort((a, b) => {
     const aTime = Date.parse(String(a.createdDateTime ?? ''));
     const bTime = Date.parse(String(b.createdDateTime ?? ''));
@@ -24,7 +59,7 @@ function newestTranscript(transcripts: Record<string, unknown>[]): Record<string
   })[0] ?? null;
 }
 
-async function pickLatestTranscriptId(meetingId: string): Promise<Record<string, unknown> | null> {
+async function pickLatestTranscriptId(meetingId: string): Promise<GraphTranscript | null> {
   const listed = await listMeetingTranscripts(meetingId);
   return newestTranscript(listed.transcripts);
 }
@@ -47,13 +82,13 @@ function meetingTitleMatches(topic: unknown, query: string): boolean {
   return topicText.includes(queryText) || queryTokens.every((token) => topicTokens.includes(token));
 }
 
-async function resolveMeetingFromQuery(query: string, top: number): Promise<{ meeting: Record<string, unknown> | null; chat?: Record<string, unknown>; errors: string[] }> {
+async function resolveMeetingFromQuery(query: string, top: number): Promise<{ meeting: GraphMeeting | null; chat?: GraphChat; errors: string[] }> {
   const listed = await listChats(top, 'meeting', false);
   const matches = listed.chats.filter((chat) => meetingTitleMatches(chat.topic, query));
   const errors: string[] = [];
 
   for (const chat of matches) {
-    const joinWebUrl = (chat.onlineMeetingInfo as { joinWebUrl?: string } | undefined)?.joinWebUrl;
+    const joinWebUrl = chat.onlineMeetingInfo?.joinWebUrl;
     if (!joinWebUrl) continue;
     try {
       const meeting = await resolveMeeting(joinWebUrl);
@@ -67,38 +102,50 @@ async function resolveMeetingFromQuery(query: string, top: number): Promise<{ me
 }
 
 async function transcriptContentForMeeting(meetingId: string, maxChars?: number): Promise<Record<string, unknown>> {
-  const transcript = await pickLatestTranscriptId(meetingId);
-  const transcriptId = typeof transcript?.id === 'string' ? transcript.id : '';
-  if (!transcriptId) {
-    return {
-      available: false,
-      reason: 'no_transcripts',
-      meeting_id: meetingId,
-    };
-  }
+  try {
+    const transcript = await pickLatestTranscriptId(meetingId);
+    if (!transcript?.id) {
+      return {
+        available: false,
+        reason: 'no_transcripts',
+        meeting_id: meetingId,
+      };
+    }
+    const transcriptId = transcript.id;
 
-  const vttContent = await getTranscriptContent(meetingId, transcriptId);
-  const limit = maxChars ?? vttContent.length;
-  const safeLimit = Math.max(200, Math.min(limit, 50_000));
-  const normalized = vttContent.replace(/\r\n/g, '\n').trim();
-  const content = normalized.slice(0, safeLimit);
-  return {
-    available: true,
-    meeting_id: meetingId,
-    transcript_id: transcriptId,
-    transcript: pickTranscript(transcript as Record<string, unknown>),
-    format: 'text/vtt',
-    content,
-    truncated: normalized.length > content.length,
-    content_length: normalized.length,
-  };
+    const vttContent = await getTranscriptContent(meetingId, transcriptId);
+    const limit = maxChars ?? vttContent.length;
+    const safeLimit = Math.max(200, Math.min(limit, 50_000));
+    const normalized = vttContent.replace(/\r\n/g, '\n').trim();
+    const content = normalized.slice(0, safeLimit);
+    return {
+      available: true,
+      meeting_id: meetingId,
+      transcript_id: transcriptId,
+      transcript: pickTranscript(transcript),
+      format: 'text/vtt',
+      content,
+      truncated: normalized.length > content.length,
+      content_length: normalized.length,
+    };
+  } catch (err) {
+    const reason = transcriptUnavailableReason(err);
+    if (reason) {
+      return {
+        available: false,
+        reason,
+        meeting_id: meetingId,
+      };
+    }
+    throw err;
+  }
 }
 
 export const teamsMeetingTools: ToolSpec[] = [
-  {
+  defineTool({
     name: 'resolve_meeting',
     description:
-      'Resolve a Teams meeting joinWebUrl to a meeting ID. Best-effort — may fail if the meeting ' +
+      'Resolve a Teams meeting joinWebUrl to a meeting ID. Best-effort - may fail if the meeting ' +
       'was not created with a calendar association or has expired. Use the joinWebUrl from get_chat ' +
       'on a meeting chat (chatType=meeting).',
     schema: z
@@ -107,13 +154,11 @@ export const teamsMeetingTools: ToolSpec[] = [
       })
       .strict(),
     run: async (params) => {
-      if (!(await isLoggedIn())) throw new Error('AUTH_REQUIRED: not logged in');
-      const joinWebUrl = String(params.join_web_url);
+      await requireLoggedIn();
+      const joinWebUrl = params.join_web_url;
 
       const cacheKey = `meeting:${joinWebUrl}`;
-      const cached = graphCache.get(cacheKey) as Record<string, unknown> | null | undefined;
-      const meeting = cached !== undefined ? cached : await resolveMeeting(joinWebUrl);
-      if (cached === undefined) graphCache.set(cacheKey, meeting as Record<string, unknown> | null, CACHE_TTL_MS);
+      const meeting = await readThroughGraphCache(cacheKey, GRAPH_CACHE_TTL_MS, () => resolveMeeting(joinWebUrl));
 
       if (!meeting) {
         return fail(
@@ -134,8 +179,8 @@ export const teamsMeetingTools: ToolSpec[] = [
         chat_info: meeting.chatInfo,
       });
     },
-  },
-  {
+  }),
+  defineTool({
     name: 'list_meeting_transcripts',
     description:
       'List transcripts for a Teams meeting. Returns transcript metadata (not content). ' +
@@ -147,27 +192,16 @@ export const teamsMeetingTools: ToolSpec[] = [
       })
       .strict(),
     run: async (params) => {
-      if (!(await isLoggedIn())) throw new Error('AUTH_REQUIRED: not logged in');
-      const meetingId = String(params.meeting_id);
+      await requireLoggedIn();
+      const meetingId = params.meeting_id;
 
       const cacheKey = `transcripts:${meetingId}`;
-      const cached = graphCache.get(cacheKey) as { transcripts: Record<string, unknown>[]; count: number } | undefined;
+      const unavailable = await withTranscriptAvailability('Transcripts not available.', { meeting_id: meetingId }, () =>
+        readThroughGraphCache(cacheKey, GRAPH_CACHE_TTL_MS, () => listMeetingTranscripts(meetingId)),
+      );
+      if (isToolSuccess(unavailable)) return unavailable;
 
-      let result: { transcripts: Record<string, unknown>[]; count: number };
-      try {
-        result = cached ?? (await listMeetingTranscripts(meetingId));
-        if (!cached) graphCache.set(cacheKey, result, CACHE_TTL_MS);
-      } catch (err) {
-        const reason = transcriptUnavailableReason(err);
-        if (reason) {
-          return ok('Transcripts not available.', {
-            available: false,
-            reason,
-            meeting_id: meetingId,
-          });
-        }
-        throw err;
-      }
+      const result = unavailable;
 
       const transcripts = result.transcripts.map((t) => pickTranscript(t));
       return ok(`${transcripts.length} transcript(s) found.`, {
@@ -177,8 +211,8 @@ export const teamsMeetingTools: ToolSpec[] = [
         transcripts,
       });
     },
-  },
-  {
+  }),
+  defineTool({
     name: 'get_meeting_transcript',
     description:
       'Get metadata for a specific meeting transcript. Returns transcript details without content. ' +
@@ -190,34 +224,22 @@ export const teamsMeetingTools: ToolSpec[] = [
       })
       .strict(),
     run: async (params) => {
-      if (!(await isLoggedIn())) throw new Error('AUTH_REQUIRED: not logged in');
-      const meetingId = String(params.meeting_id);
-      const transcriptId = String(params.transcript_id);
+      await requireLoggedIn();
+      const meetingId = params.meeting_id;
+      const transcriptId = params.transcript_id;
 
       const cacheKey = `transcript:${meetingId}:${transcriptId}`;
-      const cached = graphCache.get(cacheKey) as Record<string, unknown> | undefined;
+      const unavailable = await withTranscriptAvailability('Transcript not available.', { meeting_id: meetingId, transcript_id: transcriptId }, () =>
+        readThroughGraphCache(cacheKey, GRAPH_CACHE_TTL_MS, () => getMeetingTranscript(meetingId, transcriptId)),
+      );
+      if (isToolSuccess(unavailable)) return unavailable;
 
-      let transcript: Record<string, unknown>;
-      try {
-        transcript = cached ?? (await getMeetingTranscript(meetingId, transcriptId));
-        if (!cached) graphCache.set(cacheKey, transcript, CACHE_TTL_MS);
-      } catch (err) {
-        const reason = transcriptUnavailableReason(err);
-        if (reason) {
-          return ok('Transcript not available.', {
-            available: false,
-            reason,
-            meeting_id: meetingId,
-            transcript_id: transcriptId,
-          });
-        }
-        throw err;
-      }
+      const transcript = unavailable;
 
       return ok('Transcript metadata retrieved.', pickTranscript(transcript));
     },
-  },
-  {
+  }),
+  defineTool({
     name: 'get_latest_meeting_transcript',
     description:
       'One-step helper for transcript workflows. Given a meeting title/query, Teams join URL, or meeting_id, ' +
@@ -236,26 +258,25 @@ export const teamsMeetingTools: ToolSpec[] = [
         message: 'query, join_web_url, or meeting_id is required',
       }),
     run: async (params) => {
-      if (!(await isLoggedIn())) throw new Error('AUTH_REQUIRED: not logged in');
-      const maxChars = typeof params.max_chars === 'number' ? params.max_chars : undefined;
-      const top = typeof params.top === 'number' ? params.top : 50;
-      let meeting: Record<string, unknown> | null = null;
-      let matchedChat: Record<string, unknown> | undefined;
+      await requireLoggedIn();
+      const maxChars = params.max_chars;
+      const top = params.top ?? 50;
+      let meeting: GraphMeeting | null = null;
+      let matchedChat: GraphChat | undefined;
       const resolutionErrors: string[] = [];
 
-      if (typeof params.meeting_id === 'string') {
-        meeting = { id: params.meeting_id };
-      } else if (typeof params.join_web_url === 'string') {
+      if (params.meeting_id) {
+        meeting = { id: params.meeting_id } as GraphMeeting;
+      } else if (params.join_web_url) {
         meeting = await resolveMeeting(params.join_web_url);
-      } else if (typeof params.query === 'string') {
+      } else if (params.query) {
         const resolved = await resolveMeetingFromQuery(params.query, top);
         meeting = resolved.meeting;
         matchedChat = resolved.chat;
         resolutionErrors.push(...resolved.errors);
       }
 
-      const meetingId = typeof meeting?.id === 'string' ? meeting.id : '';
-      if (!meetingId) {
+      if (!meeting?.id) {
         return fail('MEETING_NOT_RESOLVABLE', 'Could not resolve a Teams meeting from the provided input.', {
           ...(params.query ? { query: params.query } : {}),
           ...(params.join_web_url ? { join_web_url: params.join_web_url } : {}),
@@ -264,22 +285,22 @@ export const teamsMeetingTools: ToolSpec[] = [
         });
       }
 
+      const meetingId = meeting.id;
       const transcript = await transcriptContentForMeeting(meetingId, maxChars);
-      const resolvedMeeting = meeting as Record<string, unknown>;
       return ok('Latest transcript content retrieved.', {
         ...transcript,
         meeting: {
           id: meetingId,
-          subject: resolvedMeeting.subject,
-          start_at: resolvedMeeting.startDateTime,
-          end_at: resolvedMeeting.endDateTime,
-          join_web_url: resolvedMeeting.joinWebUrl,
+          subject: meeting.subject,
+          start_at: meeting.startDateTime,
+          end_at: meeting.endDateTime,
+          join_web_url: meeting.joinWebUrl,
         },
         ...(matchedChat ? { matched_chat: pickChat(matchedChat, false) } : {}),
       });
     },
-  },
-  {
+  }),
+  defineTool({
     name: 'get_transcript_content',
     description:
       'Get the WebVTT content of a meeting transcript. If transcript_id is omitted, uses the newest ' +
@@ -294,16 +315,16 @@ export const teamsMeetingTools: ToolSpec[] = [
       })
       .strict(),
     run: async (params) => {
-      if (!(await isLoggedIn())) throw new Error('AUTH_REQUIRED: not logged in');
-      const meetingId = String(params.meeting_id);
-      let transcriptId = typeof params.transcript_id === 'string' ? params.transcript_id.trim() : '';
-      const maxChars = typeof params.max_chars === 'number' ? params.max_chars : undefined;
-      let selectedTranscript: Record<string, unknown> | null = null;
+      await requireLoggedIn();
+      const meetingId = params.meeting_id;
+      let transcriptId = params.transcript_id?.trim() ?? '';
+      const maxChars = params.max_chars;
+      let selectedTranscript: GraphTranscript | null = null;
       let usedFallbackLatest = false;
 
       if (!transcriptId) {
         selectedTranscript = await pickLatestTranscriptId(meetingId);
-        transcriptId = typeof selectedTranscript?.id === 'string' ? selectedTranscript.id : '';
+        transcriptId = selectedTranscript?.id ?? '';
         usedFallbackLatest = true;
         if (!transcriptId) {
           return ok('Transcript content not available.', {
@@ -331,14 +352,14 @@ export const teamsMeetingTools: ToolSpec[] = [
           throw err;
         }
         selectedTranscript = await pickLatestTranscriptId(meetingId);
-        const fallbackId = typeof selectedTranscript?.id === 'string' ? selectedTranscript.id : '';
+        const fallbackId = selectedTranscript?.id ?? '';
         if (!fallbackId || fallbackId === transcriptId) throw err;
         vttContent = await getTranscriptContent(meetingId, fallbackId);
         transcriptId = fallbackId;
         usedFallbackLatest = true;
       }
 
-      // Transcripts are primary content — bypass the global hardMaxChars cap.
+      // Transcripts are primary content; bypass the global hardMaxChars cap.
       // The schema already limits max_chars to 50 000; default to full content.
       const limit = maxChars ?? vttContent.length;
       const safeLimit = Math.max(200, Math.min(limit, 50_000));
@@ -356,5 +377,5 @@ export const teamsMeetingTools: ToolSpec[] = [
         content_length: normalized.length,
       });
     },
-  },
+  }),
 ];
